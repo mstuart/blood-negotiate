@@ -1,34 +1,12 @@
 # blood-negotiate
 
-Choose a response media type, language, or content coding from the representations your server can send. Pass the request's header values and your available offers to `negotiate`. You get the selected value, its position in your list, and its effective quality.
+[![Blood checks](https://github.com/mstuart/blood-negotiate/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/mstuart/blood-negotiate/actions/workflows/check.yml)
 
-[Get started](docs/pages/start.md) · [Negotiation guide](docs/pages/guide.md) · [API reference](docs/pages/api.md) · [Examples](examples/)
+Choose a media type, language, or content coding from the HTTP request headers and the representations your Blood server can send.
 
-## Install in an application
-
-Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a C compiler supported by Blood. The library has no package dependencies and requests no capabilities.
-
-You need a Git checkout of `blood-negotiate`. If you downloaded a source archive, extract it to a new directory and create a local revision there first.
-
-```sh
-git init -b main
-git add -- src package.blood package.lock LICENSE
-git commit -m "Import blood-negotiate 0.1.0"
-```
-
-From your application's root, replace the example path with the absolute path to your checkout. Use a path without spaces.
-
-```sh
-lib=/absolute/path/to/blood-negotiate
-blood pkg add "file://$lib" --name=negotiate --rev="$(git -C "$lib" rev-parse HEAD)"
-blood check --frozen
-```
-
-For shared projects, use a Git URL accessible to every developer and CI runner. The remote must contain the pinned commit. Commit `package.blood` and `package.lock` together.
+[Install](#install-in-an-application) · [Get started](docs/pages/start.md) · [Negotiation guide](docs/pages/guide.md) · [API reference](docs/pages/api.md) · [Examples](#run-all-examples)
 
 ## Choose a response format
-
-Save this test as `media_tests.blood` in your application's source directory. Change the namespace to match your package name.
 
 ```blood
 namespace examples
@@ -43,56 +21,73 @@ test "serve JSON when the client excludes HTML" {
 }
 ```
 
-Run `blood test --engine native --frozen`. The exact HTML exclusion overrides `text/*`, so the server selects JSON. The result preserves the spelling of the server's offer. Its zero-based index is 1 and its quality is 800 thousandths.
+The client excludes HTML with `q=0`, even though `text/*` matches it. JSON wins at quality 800 out of 1,000. Index 1 points to the second server offer.
+
+## Install in an application
+
+Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a C compiler supported by Blood. The library has no package dependencies and requires no capabilities.
+
+Run these commands from the directory containing your application's `package.blood`. The first fetch needs network access.
+
+```sh
+blood pkg add https://github.com/mstuart/blood-negotiate.git --name=negotiate --rev=f7e0efa149d0ec07736fffe4666ea93e3bc6c5c8
+blood check --frozen
+```
+
+Commit `package.blood` and `package.lock` together. To run the example, save [`media_tests.blood`](examples/media_tests.blood) in your application's source directory, match the namespace to your package name, and run `blood test --engine native --frozen`.
 
 ## Choose a selector
 
-Pass all values of one field as a slice of strings, without the header name. List concrete offers in server preference order.
+Pass the values of one header, without its name, and a list of concrete offers in server preference order.
 
-| Request header | Select an offer | Parse once for reuse |
+| Request field | Select once | Parse for reuse |
 | --- | --- | --- |
-| `Accept` | `media(values, offers)` | `accept(values)` |
-| `Accept-Language` | `language(values, offers)` | `accept_language(values)` |
-| `Accept-Encoding` | `encoding(values, offers)` | `accept_encoding(values)` |
+| `Accept` | `media` | `accept` |
+| `Accept-Language` | [`language`](examples/language_tests.blood) | `accept_language` |
+| `Accept-Encoding` | [`encoding`](examples/encoding_tests.blood) | `accept_encoding` |
 
-Each selector returns `Option<Choice>` and can fail with `Error`. A valid request with no acceptable offer returns `.None`. Decide whether to return HTTP 406 or use a fallback under your application's policy. Malformed input and invalid server offers produce errors. If the response can vary by request header, include each relevant field name in `Vary`.
-
-The [quality example](examples/quality_tests.blood) reuses parsed preferences. Call `prefs.quality(offer)` for one candidate or `prefs.choose(offers)` to select from a list. A quality of 0 excludes the offer. The highest quality is 1000.
+Use `.Some(choice)` to select a representation. A valid list with no acceptable offer returns `.None`. If your endpoint requires a match, return 406. [Handle malformed preferences separately](examples/rejection_tests.blood). An `InvalidOffer` error means the server supplied an invalid candidate. Include the request fields that influence the response in `Vary`.
 
 ### How the library resolves ties
 
-For each offer, the most specific matching rule determines its quality. Among equally specific rules, the higher quality wins. Across offers, the selector compares quality first, then specificity, then server order.
-
-- Media ranges support `*/*`, `type/*`, and exact media types. Required parameters must match. More matching parameters break ties at the same type specificity. Charset comparisons ignore ASCII case. Other parameter values are case sensitive.
-- Language ranges use [RFC 4647 basic filtering](https://www.rfc-editor.org/rfc/rfc4647#section-3.3.1). A range such as `fr` matches `fr-CA`. More matching subtags take precedence. The library checks subtag syntax without consulting a language registry.
-- Content codings match by name or `*`. The aliases `x-gzip` and `x-compress` match `gzip` and `compress`.
+The most specific matching rule sets each offer's quality. Equally specific rules favor the higher weight. The selector then compares offers by quality, specificity, and server order. [Parse once](examples/quality_tests.blood) to inspect several candidates.
 
 ### Handle missing and empty fields
 
-Use `[]` for an absent header. Every offer receives quality 1000. Use `[""]` for a present empty field. Empty media and language lists match nothing. An empty encoding field allows only unencoded content.
-
-Include `identity` in your encoding offers when you can serve uncompressed bytes. For a present field with no explicit identity weight, the library assigns identity the lowest positive score, 1, as a fallback. A matching coding at the same quality wins. The rule `*;q=0` excludes implicit identity. An explicit `identity` rule takes precedence over the wildcard.
-
-See [RFC 9110 section 12.5](https://www.rfc-editor.org/rfc/rfc9110#section-12.5) for the request fields. The fallback score and tie order are library policies.
+Pass `[]` if the field is absent. All valid offers tie. With `[""]`, media and language selectors find no match and the encoding selector allows only `identity`. Offer `identity` when the server can send uncompressed bytes. See [encoding fallback rules](docs/pages/guide.md#handle-missing-and-empty-fields).
 
 ## Input limits
 
-The parser accepts up to 64 field lines, 128 nonempty ranges, and 32 media parameters per item, excluding the quality weight. Selection accepts up to 128 offers. Header values and offers each have a separate 16 KiB total budget.
+Field values and server offers each have a 16 KiB budget. The parser accepts up to 64 field lines, 128 ranges, 128 offers, and 32 media parameters per item. Language matching uses [basic filtering](https://www.rfc-editor.org/rfc/rfc4647#section-3.3.1). Your application sets headers, translates content, and compresses bytes.
+
+## Run all examples
+
+From the repository root, run the [example project](examples/) with its [pinned dependencies](examples/package.blood). The first run needs GitHub access.
+
+```sh
+cd examples
+blood pkg lock
+blood check --frozen
+blood test --engine native --frozen
+```
+
+Expect `passed=5` and `failed=0`. To test local changes, return to the repository root and run `bash scripts/check-examples.sh`.
 
 ## Verify the package
 
-From the library root, run the package tests and the consumer examples.
+Run the tests from the root of this repository.
 
 ```sh
 blood check --frozen --offline
-blood lint --frozen
 blood test --engine native --frozen --offline
 bash scripts/check-examples.sh
 ```
 
+The script tests the examples in a temporary application with no capabilities.
+
 ## Build the documentation
 
-Use Node.js 24, npm, and Info-ZIP's `zip` command. From the library root, run the following commands and open [the local site](http://127.0.0.1:4181).
+Use Node.js 24, npm, and Info-ZIP's `zip` command. If Chromium is already installed, set `CHROMIUM_PATH` to its executable and skip the browser installation.
 
 ```sh
 cd docs
@@ -103,4 +98,8 @@ npm test
 npm start
 ```
 
-[MIT license](LICENSE)
+`npm run check` runs Ultracite. `npm test` builds the site and runs the browser tests. By default, `npm start` serves `http://127.0.0.1:4181`.
+
+## License
+
+[MIT](LICENSE)

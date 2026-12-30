@@ -902,3 +902,11 @@ article h3 {
 .intro h1 em {
   white-space: normal;
 }
+.sample-link {
+  margin-top: 16px;
+  font-weight: 550;
+  color: var(--accent);
+}
+#examples .sample-link a:hover {
+  text-decoration: underline;
+}

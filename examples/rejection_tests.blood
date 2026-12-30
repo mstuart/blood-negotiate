@@ -1,0 +1,8 @@
+namespace examples
+
+test "distinguish exclusion from a malformed quality" {
+    let offers: Vec<str> = ["text/html"]
+    assert negotiate.media(["*/*, text/html;q=0"], offers)? == .None
+    let result = try negotiate.media(["text/html;q=1.1"], offers)
+    assert result is .Err(.InvalidQuality)
+}

@@ -1,47 +1,31 @@
 # Get started
 
-Choose response media types, languages and content encodings from HTTP request headers in Blood.
-
-<!-- download -->
-
-## Verify your checkout
-
-Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a supported C compiler. Extract the source archive and run these commands in the library directory.
-
-```sh
-blood pkg fetch
-blood check --frozen
-blood test --engine native --frozen
-bash scripts/check-examples.sh
-```
-
-The script uses a temporary application and a fresh package cache. Allow Git access to fetch any dependencies. The examples use local fixtures.
+Choose a media type, language, or content coding from the HTTP request headers and the representations your Blood server can send. This example runs as a native test without a live server.
 
 ## Install in an application
 
-Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a C compiler supported by Blood. The library has no package dependencies and requests no capabilities.
+Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a C compiler supported by Blood. The library has no package dependencies and requires no capabilities.
 
-You need a Git checkout of `blood-negotiate`. If you downloaded a source archive, extract it to a new directory and create a local revision there first.
-
-```sh
-git init -b main
-git add -- src package.blood package.lock LICENSE
-git commit -m "Import blood-negotiate 0.1.0"
-```
-
-From your application's root, replace the example path with the absolute path to your checkout. Use a path without spaces.
+If you already have a Blood application, open its root directory and skip the setup block. To try the example in a new directory, create a package named `examples`.
 
 ```sh
-lib=/absolute/path/to/blood-negotiate
-blood pkg add "file://$lib" --name=negotiate --rev="$(git -C "$lib" rev-parse HEAD)"
-blood check --frozen
+mkdir examples
+cd examples
+git init
+printf '%s\n' 'Package { name: "examples", toolchain: "0.0.27", caps: [] }' > package.blood
 ```
 
-For shared projects, use a Git URL accessible to every developer and CI runner. The remote must contain the pinned commit. Commit `package.blood` and `package.lock` together.
+Add the public Git dependency at a fixed revision. Allow network access for the first fetch.
+
+```sh
+blood pkg add https://github.com/mstuart/blood-negotiate.git --name=negotiate --rev=f7e0efa149d0ec07736fffe4666ea93e3bc6c5c8
+```
+
+Check that `package.blood` lists `negotiate` and that `package.lock` records the revision. Commit both files together in a shared application.
 
 ## Choose a response format
 
-Save this test as `media_tests.blood` in your application's source directory. Change the namespace to match your package name.
+Save this test as `media_tests.blood` next to the new manifest. For an existing application, use its source directory and change `namespace examples` to match the package name.
 
 ```blood
 namespace examples
@@ -56,6 +40,46 @@ test "serve JSON when the client excludes HTML" {
 }
 ```
 
-Run `blood test --engine native --frozen`. The exact HTML exclusion overrides `text/*`, so the server selects JSON. The result preserves the spelling of the server's offer. Its zero-based index is 1 and its quality is 800 thousandths.
+Check the package and run the test from the application root.
 
-Read the [guide](guide.md) for more examples and the [API reference](api.md) for signatures.
+```sh
+blood check --frozen
+blood test --engine native --frozen
+```
+
+The new package should report one passing test. The client excludes HTML with `q=0`, even though `text/*` matches it. JSON wins at quality 800 out of 1,000. Index 1 points to the second server offer.
+
+Each element in `fields` represents one complete `Accept` field value. The test uses two lines. The client can also send the same preferences in one comma-separated line. Use `choice.index` to pick the matching encoder in your application.
+
+See the [guide](guide.md) for integration examples and the [API reference](api.md) for limits and failures.
+
+## Run all examples
+
+You can run the [example project](https://github.com/mstuart/blood-negotiate/tree/main/examples) with its own `package.blood`. Extract the example ZIP into an empty directory and run these commands there. Git needs access to GitHub for the first install.
+
+<!-- examples -->
+
+```sh
+git init -q
+blood pkg lock
+blood check --frozen
+blood test --engine native --frozen
+```
+
+Expect `passed=5` and `failed=0`. Once the dependencies are cached, rerun the tests with `blood test --engine native --frozen --offline`.
+
+## Verify your checkout
+
+To test the library itself, use the [public repository](https://github.com/mstuart/blood-negotiate) or extract the source archive below.
+
+<!-- download -->
+
+Run these commands from the library root.
+
+```sh
+blood check --frozen --offline
+blood test --engine native --frozen --offline
+bash scripts/check-examples.sh
+```
+
+The script tests the examples in a temporary application with no capabilities.

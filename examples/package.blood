@@ -1,0 +1,8 @@
+Package {
+    name: "examples"
+    toolchain: "0.0.27"
+    caps: []
+    deps: [
+        Dep { name: "negotiate", source: .Git { url: "https://github.com/mstuart/blood-negotiate.git", rev: "f7e0efa149d0ec07736fffe4666ea93e3bc6c5c8" }, caps: [] }
+    ]
+}
