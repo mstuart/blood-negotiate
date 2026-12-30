@@ -1,0 +1,10 @@
+namespace examples
+
+test "distinguish a missing field from an empty one" {
+    let offers: Vec<str> = ["gzip", "identity"]
+    let missing = negotiate.encoding([], offers)?
+    let empty = negotiate.encoding([""], offers)?
+    assert missing is .Some(hit) && hit.value == "gzip"
+    assert empty is .Some(hit) && hit.value == "identity"
+    assert negotiate.encoding(["*;q=0"], offers)? == .None
+}

@@ -1,0 +1,109 @@
+namespace negotiate
+
+test "every thousandth parses exactly with no float conversion" {
+    for n in 0u64..1000 {
+        let raw = if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+        assert accept_encoding(["gzip;q=0.$raw"])?.quality("gzip")? == n
+    }
+    for raw in ["1", "1.", "1.0", "1.00", "1.000"] {
+        assert accept_language(["en;Q=$raw"])?.quality("en")? == 1000
+    }
+    for raw in ["0", "0.", "0.0", "0.00", "0.000"] {
+        assert accept(["text/html;q=$raw"])?.quality("text/html")? == 0
+    }
+}
+
+test "bad quality syntax fails consistently for all dimensions" {
+    for raw in ["", ".1", "01", "00", "2", "1.001", "1.0000", "0.1234", "0.0.1", "0.5x",
+        "+1", "-0", " 0", "\"0.2\"", "0;Q=1", "0.1 0", "1e0", "NaN", "0.é"] {
+        assert (try accept(["text/plain;q=$raw"])) is .Err(.InvalidQuality)
+        assert (try accept_language(["de;q=$raw"])) is .Err(.InvalidQuality)
+        assert (try accept_encoding(["br;q=$raw"])) is .Err(.InvalidQuality)
+    }
+}
+
+test "empty list members and optional whitespace preserve adjacent ranges" {
+    let prefs = accept([" , \t, TEXT/PLAIN \t;\tQ=0.8 ,", "", " , image/*, , "])?
+    assert prefs.quality("text/plain")? == 800
+    assert prefs.quality("image/png")? == 1000
+    assert accept_language(["\ten-US\t;\tq=0.9 , fr"])?.quality("en-US")? == 900
+}
+
+test "media grammar rejects malformed and ambiguous parameters" {
+    for bad in ["text", "text/", "*/json", "*", "/json", "application/*+json",
+        " text /html", "text/ html", "a/b c/d", "text/plain; value", "text/plain;x=",
+        "a/b; name =val", "a/b; name= value", "a/b;q =1", "a/b;title=\"x\"junk",
+        "a/b;title=\"unterminated", "a/b;title=\"x\\", "é/é", "text/plain,;"] {
+        assert (try accept([bad.clone()])) is .Err(_)
+    }
+    assert (try accept(["a/b; x=1; X=2"])) is .Err(.DuplicateParameter)
+    assert (try accept(["a/b;x=\"open", "close\""])) is .Err(.InvalidMedia)
+}
+
+test "language and coding headers require basic ranges or whole tokens" {
+    for bad in ["-en", "1abc", "12", "en-us-", "en--us", "a-b-cdefghijk",
+        "abcdefghz", "en-*", "*-GB", "en_us", "dé", "en;foo=1", "en;"] {
+        assert (try accept_language([bad.clone()])) is .Err(_)
+    }
+    for bad in ["br gzip", "g*zip", "foo/bar", "zstd;q", "gzip;level=1", "gzip;", "é"] {
+        assert (try accept_encoding([bad.clone()])) is .Err(_)
+    }
+}
+
+test "offers are concrete and all are validated even after a perfect match" {
+    for bad in ["*/*", "text/*", "text", "text/plain;q=1", "a/b;v=1;V=2",
+        "text/plain, text/html", "text/plain,", " text/plain", "text/html ", ""] {
+        assert (try media([], ["image/png", bad.clone()])) is .Err(.InvalidOffer)
+    }
+    assert (try language(["*"], ["fi", "*"])) is .Err(.InvalidOffer)
+    assert (try encoding([], ["br;q=0.3"])) is .Err(.InvalidOffer)
+    assert (try encoding([""], ["gzip, br"])) is .Err(.InvalidOffer)
+    assert (try media(["bad"], [])) is .Err(.InvalidMedia)
+}
+
+test "HTTP control bytes are rejected even inside quotes and ignored fields" {
+    for b in 0u8..=127u8 {
+        if b == 9 || (b >= 32 && b < 127) { continue }
+        let byte = ""
+        byte.push_ascii(std.text.Ascii(b))
+        assert (try accept(["a/b;v=\"before${byte}after\""])) is .Err(.InvalidControl)
+        assert (try accept_encoding(["gzip", "br$byte"])) is .Err(.InvalidControl)
+        assert (try language([], ["en$byte"])) is .Err(.InvalidControl)
+    }
+}
+
+test "byte budgets apply independently to combined fields and combined offers" {
+    let long = std.text.repeat("x", MAX_BYTES - 1)
+    assert accept_encoding(["a", long.clone()])?.quality(long)? == 1000
+    assert (try accept_encoding(["ab", long.clone()])) is .Err(.TooLong)
+    assert (try encoding([], ["ab", long.clone()])) is .Err(.TooLong)
+    assert encoding([], ["a", long.clone()])? is .Some(_)
+    assert (try accept([])?.quality("a/$long")) is .Err(.TooLong)
+    let quoted = std.text.repeat("é", MAX_BYTES / 2)
+    assert (try accept(["a/b;x=\"$quoted\""])) is .Err(.TooLong)
+}
+
+test "line range and offer counts include their last permitted entry" {
+    let lines: Vec<str> = []
+    for _ in 0..MAX_LINES { lines.push("") }
+    assert accept(lines)?.quality("text/plain")? == 0
+    lines.push("")
+    assert (try accept(lines)) is .Err(.TooManyLines)
+    let many = std.text.repeat("en,", MAX_RANGES)
+    assert accept_language([many.clone()])?.quality("en")? == 1000
+    assert (try accept_language([many, "de"])) is .Err(.TooManyRanges)
+    let offers: Vec<str> = []
+    for _ in 0..MAX_OFFERS { offers.push("en") }
+    assert language(["*"], offers)? is .Some(_)
+    offers.push("de")
+    assert (try language(["*"], offers)) is .Err(.TooManyOffers)
+}
+
+test "media parameter count excludes the quality weight" {
+    let offer = "text/html"
+    for i in 0..MAX_PARAMETERS { offer.push(";k$i=v") }
+    assert accept(["$offer;q=0.9"])?.quality(offer)? == 900
+    offer.push(";extra=v")
+    assert (try accept([])?.quality(offer)) is .Err(.TooManyParameters)
+    assert (try accept([offer])) is .Err(.TooManyParameters)
+}

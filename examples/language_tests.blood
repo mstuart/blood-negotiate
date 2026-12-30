@@ -1,0 +1,7 @@
+namespace examples
+
+test "choose a regional translation" {
+    let fields: Vec<str> = ["fr, en;q=0.5"]
+    let choice = negotiate.language(fields, ["en-US", "fr-CA"])?
+    assert choice is .Some(hit) && hit.value == "fr-CA"
+}

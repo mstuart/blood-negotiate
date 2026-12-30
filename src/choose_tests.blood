@@ -1,0 +1,146 @@
+namespace negotiate
+
+test "RFC 9110 Accept example assigns the governing range to each representation" {
+    let prefs = accept([
+        "text/*;q=0.3, text/plain;q=0.7, text/plain;format=flowed",
+        "text/plain;format=fixed;q=0.4, */*;q=0.5",
+    ])?
+    assert prefs.quality("text/plain;format=flowed")? == 1000
+    assert prefs.quality("text/plain")? == 700
+    assert prefs.quality("text/html")? == 300
+    assert prefs.quality("image/jpeg")? == 500
+    assert prefs.quality("text/plain;format=fixed")? == 400
+    assert prefs.quality("text/html;level=3")? == 300
+}
+
+test "a more specific media exclusion suppresses positive wildcards" {
+    let prefs = accept(["*/*, text/*;q=0.5, text/plain;q=0"])?
+    assert prefs.quality("text/plain")? == 0
+    assert prefs.choose(["text/plain", "text/plain;charset=utf-8"])? == .None
+    assert prefs.choose(["text/html", "image/png"])? == .Some(Choice {
+        index: 1, value: "image/png", quality: 1000,
+    })
+}
+
+test "media parameter matching uses a subset regardless of order" {
+    let prefs = accept(["text/*;charset=utf-8;version=2, text/plain;q=0.4",
+        "text/plain;version=2;q=0.7", "TEXT/PLAIN;Q=0.8;Charset=\"UTF-8\";VERSION=2"])?
+    assert prefs.quality("text/plain; version=2; charset=utf-8; boundary=abc")? == 800
+    assert prefs.quality("text/plain; version=2")? == 700
+    assert prefs.quality("text/plain; charset=ascii")? == 400
+    assert prefs.quality("text/html; charset=utf-8; version=2")? == 1000
+}
+
+test "exact media type outranks even a parameterized wildcard" {
+    let prefs = accept(["text/*;a=1;b=2, text/plain;q=0.2, */*;a=1;b=2;q=0"])?
+    assert prefs.quality("text/plain;a=1;b=2")? == 200
+    assert prefs.quality("text/html;a=1;b=2")? == 1000
+    assert prefs.quality("application/json;a=1;b=2")? == 0
+}
+
+test "quoted media parameters handle escaped pairs separators and UTF-8" {
+    let field = r#"text/plain;x="A,b;c\"d\\é";y="";q=0.12, application/json"#
+    let prefs = accept([field])?
+    assert prefs.quality(r#"TEXT/PLAIN;Y="";X="A,b;c\"d\\é""#)? == 120
+    assert prefs.quality(r#"text/plain;x="a,b;c\"d\\é";y="""#)? == 0
+    assert prefs.quality("application/json")? == 1000
+    assert accept(["text/plain; ;format=\"flowed\";;"])?.quality("text/plain;format=flowed")? == 1000
+}
+
+test "quality wins across offers then specificity then server order" {
+    let fields: Vec<str> = ["text/plain;q=0.7, application/json;q=0.7, */*;q=0.7"]
+    let offers: Vec<str> = ["image/png", "Application/JSON", "text/plain"]
+    assert media(fields, offers)? == .Some(Choice { index: 1, value: "Application/JSON", quality: 700 })
+    assert media(["text/plain;q=0.5, */*"], offers)? == .Some(Choice {
+        index: 0, value: "image/png", quality: 1000,
+    })
+}
+
+test "equal specificity uses the largest quality across repeated ranges" {
+    let prefs = accept(["text/plain;q=0.2", "TEXT/plain;q=0.8", "text/plain;q=0.6"])?
+    assert prefs.quality("text/plain")? == 800
+    assert accept_language(["en;q=0.6, EN;q=0.2"])?.quality("en")? == 600
+    assert accept_encoding(["gzip;q=0, gzip;q=0.1"])?.quality("gzip")? == 100
+}
+
+test "a missing header accepts every offer and leaves preference to the server" {
+    assert media([], ["image/png", "text/html"])? == .Some(Choice {
+        value: "image/png", index: 0, quality: 1000,
+    })
+    assert language([], ["fr", "en-US"])? == .Some(Choice { value: "fr", index: 0, quality: 1000 })
+    assert encoding([], ["br", "identity"])? == .Some(Choice { value: "br", index: 0, quality: 1000 })
+    assert accept_encoding([])?.quality("identity")? == 1000
+    assert media([], [])? == .None
+    assert language(["*"], [])? == .None
+    assert encoding(["*"], [])? == .None
+}
+
+test "empty headers have no matching ranges except implicit identity" {
+    assert media([""], ["text/html"])? == .None
+    assert language([" , ", "\t,, "], ["en"])? == .None
+    assert encoding([""], ["gzip"])? == .None
+    assert encoding([""], ["br", "identity"])? == .Some(Choice {
+        value: "identity", index: 1, quality: 1,
+    })
+}
+
+test "basic language filtering requires a whole subtag prefix" {
+    let prefs = accept_language(["zh-Hant, en;q=0.7, fr-CH;q=0.5, es-419"])?
+    assert prefs.quality("zh-hant-TW")? == 1000
+    assert prefs.quality("zh")? == 0
+    assert prefs.quality("en-GB")? == 700
+    assert prefs.quality("ENG")? == 0
+    assert prefs.quality("fr")? == 0
+    assert prefs.quality("es-419")? == 1000
+    assert prefs.choose(["fr-CH", "zh-Hant-HK", "zh-Hant-TW"])? == .Some(Choice {
+        value: "zh-Hant-HK", index: 1, quality: 1000,
+    })
+}
+
+test "specific language ranges override both wildcard and parent" {
+    let prefs = accept_language(["*;q=0.6, en;q=0, en-US;q=1, en-US-x;q=0.1"])?
+    assert prefs.quality("en-GB")? == 0
+    assert prefs.quality("en-US")? == 1000
+    assert prefs.quality("en-US-x-app")? == 100
+    assert prefs.quality("de-DE")? == 600
+    assert language(["fr, en-US"], ["fr", "en-US"])? == .Some(Choice {
+        index: 1, value: "en-US", quality: 1000,
+    })
+}
+
+test "identity is a fallback even for minimally weighted coding offers" {
+    let prefs = accept_encoding(["gzip;q=0.001"])?
+    assert prefs.quality("br")? == 0
+    assert prefs.quality("identity")? == 1
+    assert prefs.choose(["identity", "gzip"])? == .Some(Choice {
+        value: "gzip", index: 1, quality: 1,
+    })
+    assert prefs.choose(["identity", "br"])? == .Some(Choice {
+        value: "identity", index: 0, quality: 1,
+    })
+    assert encoding(["*;q=0.001"], ["identity", "br"])? == .Some(Choice {
+        value: "br", index: 1, quality: 1,
+    })
+}
+
+test "explicit identity and wildcard exclusions apply to unencoded content" {
+    assert encoding(["*;q=0"], ["gzip", "identity"])? == .None
+    assert encoding(["identity;q=0"], ["gzip", "identity"])? == .None
+    assert encoding(["gzip;q=0, identity;q=0, *"], ["gzip", "identity"])? == .None
+    assert encoding(["*;q=0, identity;q=0.2"], ["gzip", "IDENTITY"])? == .Some(Choice {
+        value: "IDENTITY", index: 1, quality: 200,
+    })
+    assert encoding(["gzip;q=0.6, identity;q=0.8"], ["gzip", "identity"])? == .Some(Choice {
+        value: "identity", index: 1, quality: 800,
+    })
+}
+
+test "content coding aliases compare case insensitively and preserve server spelling" {
+    let prefs = accept_encoding(["X-GZIP;q=0.7, compress, *;q=0"])?
+    assert prefs.quality("gzip")? == 700
+    assert prefs.quality("x-coMPress")? == 1000
+    assert prefs.quality("br")? == 0
+    assert prefs.choose(["gzip", "X-Compress"])? == .Some(Choice {
+        value: "X-Compress", index: 1, quality: 1000,
+    })
+}

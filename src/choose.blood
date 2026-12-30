@@ -1,0 +1,125 @@
+namespace negotiate
+
+/// The selected offer, using its original spelling, zero-based index in the
+/// server's list, and effective quality in thousandths.
+@derive(Eq, Show)
+pub struct Choice {
+    pub value: str
+    pub index: u64
+    pub quality: u64
+}
+
+@derive(Copy)
+priv struct Score {
+    priv quality: u64 = 0
+    priv specificity: u64 = 0
+}
+
+priv fn parameters_match(rule: Rule, offer: Rule) -> bool {
+    if rule.params.len() > offer.params.len() { return false }
+    for required in rule.params {
+        let found = for actual in offer.params {
+            if required.name == actual.name && required.value == actual.value {
+                break true
+            }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+// Zero denotes no match, one the least specific wildcard. A concrete
+// type outranks any number of parameters on a less precise media range.
+priv fn specificity(kind: Kind, rule: Rule, offer: Rule) -> u64 {
+    if kind == .Media {
+        let level = 0u64
+        if rule.name != "*" {
+            if rule.name != offer.name { return 0 }
+            level = 1
+            if rule.subtype != "*" {
+                if rule.subtype != offer.subtype { return 0 }
+                level = 2
+            }
+        }
+        if !parameters_match(rule, offer) { return 0 }
+        return 1 + level * (MAX_PARAMETERS + 1) + rule.params.len()
+    }
+    if rule.name == "*" { return 1 }
+    if kind == .Encoding {
+        return if rule.name == offer.name { 2 } else { 0 }
+    }
+    if !offer.name.starts_with(rule.name) { return 0 }
+    let len = rule.name.len()
+    if len < offer.name.len() && offer.name.byte(len) != '-' { return 0 }
+    let depth = 2u64
+    let bytes: [u8] = rule.name
+    for b in bytes {
+        if b == '-' { depth += 1 }
+    }
+    depth
+}
+
+// Resolve the governing rule *before* comparing weights across offers.
+// In particular a specific q=0 overrides an otherwise acceptable wildcard.
+priv fn score(prefs: Preferences, value: str) -> Score fails { Error } {
+    let offer = parse_offer(prefs.kind, value)?
+    if prefs.missing { return Score { quality: 1000 } }
+    let best = Score {}
+    for rule in prefs.rules {
+        let rank = specificity(prefs.kind, rule, offer)
+        if rank == 0 { continue }
+        if rank > best.specificity || (rank == best.specificity && rule.weight > best.quality) {
+            best = Score { quality: rule.weight, specificity: rank }
+        }
+    }
+    // An unmentioned identity is a fallback unless *;q=0 excludes it.
+    // Even a wildcard coding at q=0.001 wins the tie against this fallback.
+    if prefs.kind == .Encoding && offer.name == "identity" && best.specificity < 2 {
+        if best.specificity == 0 || best.quality != 0 { return Score { quality: 1 } }
+    }
+    best
+}
+
+/// Return 0 for a rejected or unmatched offer and 1 through 1000 otherwise.
+/// Implicit identity receives the lowest positive score as a fallback.
+pub fn Preferences.quality(prefs: Preferences, offer: str) -> u64 fails { Error } {
+    score(prefs, offer)?.quality
+}
+
+/// Validate every offer. Choose highest quality, then highest specificity,
+/// then earliest server position. None means no acceptable representation.
+pub fn Preferences.choose(prefs: Preferences, offers: [str]) -> Option<Choice> fails { Error } {
+    if offers.len() > MAX_OFFERS { fail .TooManyOffers }
+    let remaining = MAX_BYTES
+    let best = Score {}
+    let index = 0u64
+    for i in 0..offers.len() {
+        if offers[i].len() > remaining { fail .TooLong }
+        remaining -= offers[i].len()
+        let candidate = score(prefs, offers[i])?
+        if candidate.quality == 0 { continue }
+        if candidate.quality > best.quality ||
+            (candidate.quality == best.quality && candidate.specificity > best.specificity) {
+            best = candidate
+            index = i
+        }
+    }
+    if best.quality == 0 { return .None }
+    .Some(Choice { value: offers[index].clone(), index, quality: best.quality })
+}
+
+/// Select one concrete media type from the server's offers using Accept.
+pub fn media(values: [str], offers: [str]) -> Option<Choice> fails { Error } {
+    accept(values)?.choose(offers)?
+}
+
+/// Select a language tag using Accept-Language and basic prefix filtering.
+pub fn language(values: [str], offers: [str]) -> Option<Choice> fails { Error } {
+    accept_language(values)?.choose(offers)?
+}
+
+/// Select a content coding using Accept-Encoding. Include "identity" in
+/// offers if the server can return the representation without compression.
+pub fn encoding(values: [str], offers: [str]) -> Option<Choice> fails { Error } {
+    accept_encoding(values)?.choose(offers)?
+}

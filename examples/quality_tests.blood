@@ -1,0 +1,10 @@
+namespace examples
+
+test "reuse preferences across media offers" {
+    let prefs = negotiate.accept(["text/*;q=0.5, text/plain;format=flowed"])?
+    assert prefs.quality("text/plain")? == 500
+    assert prefs.quality("text/plain; format=flowed")? == 1000
+    assert prefs.quality("image/png")? == 0
+    let choice = prefs.choose(["image/png", "text/plain"])?
+    assert choice is .Some(hit) && hit.index == 1
+}

@@ -1,0 +1,10 @@
+namespace examples
+
+test "serve JSON when the client excludes HTML" {
+    let fields: Vec<str> = ["text/*, text/html;q=0", "application/json;q=0.8"]
+    let offers: Vec<str> = ["text/html", "application/json"]
+    let result = negotiate.media(fields, offers)?
+    assert result == .Some(negotiate.Choice {
+        value: "application/json", index: 1, quality: 800,
+    })
+}

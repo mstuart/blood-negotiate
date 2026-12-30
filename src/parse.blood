@@ -1,0 +1,249 @@
+namespace negotiate
+
+/// Aggregate byte budget for the field values or, separately, the offers.
+pub const MAX_BYTES: u64 = 16384
+pub const MAX_LINES: u64 = 64
+pub const MAX_RANGES: u64 = 128
+pub const MAX_OFFERS: u64 = 128
+/// Maximum number of media parameters per range or offer, excluding q.
+pub const MAX_PARAMETERS: u64 = 32
+
+/// Parsing and selection failures omit the caller's field values.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    TooLong
+    TooManyLines
+    TooManyRanges
+    TooManyOffers
+    TooManyParameters
+    InvalidControl
+    InvalidMedia
+    InvalidLanguage
+    InvalidEncoding
+    InvalidQuality
+    DuplicateParameter
+    InvalidOffer
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Media, Language, Encoding }
+
+priv struct Parameter {
+    priv name: str
+    priv value: str
+}
+
+// A concrete server offer and a client range share the same grammar except
+// that only a client may specify wildcards and a weight.
+priv struct Rule {
+    priv name: str
+    priv subtype: str = ""
+    priv params: Vec<Parameter> = []
+    priv weight: u64 = 1000
+}
+
+/// Parsed preferences own their data. Reuse them for multiple choices.
+pub struct Preferences {
+    priv kind: Kind
+    priv missing: bool
+    priv rules: Vec<Rule> = []
+}
+
+priv fn check_input(raw: [u8]) fails { Error } {
+    if raw.len() > MAX_BYTES { fail .TooLong }
+    for b in raw {
+        if (b < 32 && b != '\t') || b == 127 { fail .InvalidControl }
+    }
+}
+
+priv fn skip_ows(raw: [u8], mut at: u64) {
+    while at < raw.len() && (raw[at] == ' ' || raw[at] == '\t') { at += 1 }
+}
+
+priv fn token(raw: [u8], mut at: u64, bad: Error) -> str fails { Error } {
+    let start = at
+    while at < raw.len() {
+        let b = raw[at]
+        if !std.text.is_ascii_alnum(b) && std.bytes.find_byte_opt(r#"!#$%&'*+-.^_`|~"#, b) is .None { break }
+        at += 1
+    }
+    if start == at { fail bad }
+    try { std.bytes.to_str(raw[start..at])? } catch { _ => fail bad }
+}
+
+// A quoted comma or semicolon belongs to the value. Decode quoted pairs
+// before comparing parameter values, leaving all other bytes unchanged.
+priv fn parameter_value(raw: [u8], mut at: u64) -> str fails { Error } {
+    if at == raw.len() || raw[at] != '"' { return token(raw, mut at, .InvalidMedia)? }
+    at += 1
+    let value = std.bytes.Bytes.new()
+    while at < raw.len() {
+        let b = raw[at]
+        at += 1
+        if b == '"' {
+            return try { value.into_str()? } catch { _ => fail .InvalidMedia }
+        }
+        if b == '\\' {
+            if at == raw.len() { fail .InvalidMedia }
+            b = raw[at]
+            at += 1
+        }
+        value.push_byte(b)
+    }
+    fail .InvalidMedia
+}
+
+// RFC 9110 §12.4.2 allows an empty fractional part, but requires a leading
+// digit and permits at most three decimal places. No floating-point rounding.
+priv fn read_weight(raw: [u8], mut at: u64) -> u64 fails { Error } {
+    if at == raw.len() || (raw[at] != '0' && raw[at] != '1') { fail .InvalidQuality }
+    let weight = (raw[at] - '0').to_u64() * 1000
+    at += 1
+    if at < raw.len() && raw[at] == '.' {
+        at += 1
+        let factor = 100u64
+        while at < raw.len() && raw[at] >= '0' && raw[at] <= '9' {
+            if factor == 0 { fail .InvalidQuality }
+            weight += (raw[at] - '0').to_u64() * factor
+            factor /= 10
+            at += 1
+        }
+    }
+    if weight > 1000 { fail .InvalidQuality }
+    skip_ows(raw, mut at)
+    if at < raw.len() && raw[at] != ',' && raw[at] != ';' { fail .InvalidQuality }
+    weight
+}
+
+priv fn basic_language(raw: [u8]) -> bool {
+    let first = true
+    let len = 0u64
+    for b in raw {
+        if b == '-' {
+            if len == 0 { return false }
+            first = false
+            len = 0
+        } else {
+            if !std.text.is_ascii_alnum(b) || (first && !std.text.is_ascii_alpha(b)) { return false }
+            len += 1
+            if len > 8 { return false }
+        }
+    }
+    len != 0
+}
+
+priv fn read_name(kind: Kind, raw: [u8], mut at: u64) -> Rule fails { Error } {
+    match kind {
+        .Media => {
+            let name = std.text.ascii_lower_str(token(raw, mut at, .InvalidMedia)?)
+            if at == raw.len() || raw[at] != '/' { fail .InvalidMedia }
+            at += 1
+            let subtype = std.text.ascii_lower_str(token(raw, mut at, .InvalidMedia)?)
+            if name == "*" && subtype != "*" { fail .InvalidMedia }
+            if (name != "*" && name.contains("*")) || (subtype != "*" && subtype.contains("*")) {
+                fail .InvalidMedia
+            }
+            Rule { name, subtype }
+        },
+        .Language => {
+            let name = std.text.ascii_lower_str(token(raw, mut at, .InvalidLanguage)?)
+            if name != "*" && !basic_language(name) { fail .InvalidLanguage }
+            Rule { name }
+        },
+        .Encoding => {
+            let name = std.text.ascii_lower_str(token(raw, mut at, .InvalidEncoding)?)
+            if name != "*" && name.contains("*") { fail .InvalidEncoding }
+            if name == "x-gzip" { name = "gzip" }
+            if name == "x-compress" { name = "compress" }
+            Rule { name }
+        },
+    }
+}
+
+priv fn read_rule(kind: Kind, raw: [u8], mut at: u64, offer: bool) -> Rule fails { Error } {
+    let rule = read_name(kind, raw, mut at)?
+    if offer && (rule.name == "*" || rule.subtype == "*") { fail .InvalidOffer }
+    let weighted = false
+    skip_ows(raw, mut at)
+    while at < raw.len() && raw[at] == ';' {
+        at += 1
+        skip_ows(raw, mut at)
+        // Empty media parameter slots are permitted by RFC 9110 §5.6.6.
+        if kind == .Media && (at == raw.len() || raw[at] == ';' || raw[at] == ',') { continue }
+        let bad = if kind == .Media { Error.InvalidMedia } else { Error.InvalidQuality }
+        let name = std.text.ascii_lower_str(token(raw, mut at, bad)?)
+        if at == raw.len() || raw[at] != '=' {
+            if name == "q" { fail .InvalidQuality }
+            fail bad
+        }
+        at += 1
+        if name == "q" {
+            if offer || weighted { fail .InvalidQuality }
+            rule.weight = read_weight(raw, mut at)?
+            weighted = true
+        } else {
+            if kind != .Media { fail .InvalidQuality }
+            if rule.params.len() == MAX_PARAMETERS { fail .TooManyParameters }
+            for param in rule.params {
+                if name == param.name { fail .DuplicateParameter }
+            }
+            let value = parameter_value(raw, mut at)?
+            if name == "charset" { value = std.text.ascii_lower_str(value) }
+            rule.params.push(Parameter { name, value })
+            skip_ows(raw, mut at)
+        }
+    }
+    if at < raw.len() && raw[at] != ',' {
+        match kind {
+            .Media => fail .InvalidMedia,
+            .Language => fail .InvalidLanguage,
+            .Encoding => fail .InvalidEncoding,
+        }
+    }
+    rule
+}
+
+priv fn parse_fields(kind: Kind, values: [str]) -> Preferences fails { Error } {
+    if values.len() > MAX_LINES { fail .TooManyLines }
+    let prefs = Preferences { kind, missing: values.len() == 0 }
+    let remaining = MAX_BYTES
+    for line in values {
+        if line.len() > remaining { fail .TooLong }
+        remaining -= line.len()
+        check_input(line)?
+        let raw: [u8] = line
+        let at = 0u64
+        while at < raw.len() {
+            skip_ows(raw, mut at)
+            if at == raw.len() { break }
+            if raw[at] != ',' {
+                if prefs.rules.len() == MAX_RANGES { fail .TooManyRanges }
+                prefs.rules.push(read_rule(kind, raw, mut at, false)?)
+                if at == raw.len() { break }
+            }
+            at += 1
+        }
+    }
+    prefs
+}
+
+priv fn parse_offer(kind: Kind, offer: str) -> Rule fails { Error } {
+    check_input(offer)?
+    if offer.is_empty() || std.text.trim_view(offer).len() != offer.len() { fail .InvalidOffer }
+    let at = 0u64
+    let rule = try { read_rule(kind, offer, mut at, true)? } catch {
+        Error.TooManyParameters => fail Error.TooManyParameters,
+        _ => fail Error.InvalidOffer,
+    }
+    if at != offer.len() { fail .InvalidOffer }
+    rule
+}
+
+/// Parse Accept values. Pass an empty slice when the header is absent.
+pub fn accept(values: [str]) -> Preferences fails { Error } { parse_fields(.Media, values)? }
+
+/// Parse Accept-Language using RFC 4647 basic language ranges.
+pub fn accept_language(values: [str]) -> Preferences fails { Error } { parse_fields(.Language, values)? }
+
+/// Parse Accept-Encoding, preserving the distinction between absent and empty.
+pub fn accept_encoding(values: [str]) -> Preferences fails { Error } { parse_fields(.Encoding, values)? }
