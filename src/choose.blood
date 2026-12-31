@@ -9,8 +9,20 @@ pub struct Choice {
     pub quality: u64
 }
 
+/// The governing range index skips empty members and spans all field lines.
+@derive(Copy, Eq, Show)
+pub enum Basis { Missing, Unmatched, ImplicitIdentity, Range(u64) }
+
+/// An explanation never includes raw client values.
+@derive(Copy, Eq, Show)
+pub struct Assessment {
+    pub quality: u64
+    pub basis: Basis
+}
+
 @derive(Copy)
 priv struct Score {
+    priv basis: Basis = .Unmatched
     priv quality: u64 = 0
     priv specificity: u64 = 0
 }
@@ -63,19 +75,20 @@ priv fn specificity(kind: Kind, rule: Rule, offer: Rule) -> u64 {
 // In particular a specific q=0 overrides an otherwise acceptable wildcard.
 priv fn score(prefs: Preferences, value: str) -> Score fails { Error } {
     let offer = parse_offer(prefs.kind, value)?
-    if prefs.missing { return Score { quality: 1000 } }
+    if prefs.missing { return Score { quality: 1000, basis: .Missing } }
     let best = Score {}
-    for rule in prefs.rules {
+    for i in 0u64..prefs.rules.len() {
+        let rule = prefs.rules[i]
         let rank = specificity(prefs.kind, rule, offer)
         if rank == 0 { continue }
         if rank > best.specificity || (rank == best.specificity && rule.weight > best.quality) {
-            best = Score { quality: rule.weight, specificity: rank }
+            best = Score { quality: rule.weight, specificity: rank, basis: .Range(i) }
         }
     }
     // An unmentioned identity is a fallback unless *;q=0 excludes it.
     // Even a wildcard coding at q=0.001 wins the tie against this fallback.
     if prefs.kind == .Encoding && offer.name == "identity" && best.specificity < 2 {
-        if best.specificity == 0 || best.quality != 0 { return Score { quality: 1 } }
+        if best.specificity == 0 || best.quality != 0 { return Score { quality: 1, basis: .ImplicitIdentity } }
     }
     best
 }
@@ -86,26 +99,91 @@ pub fn Preferences.quality(prefs: Preferences, offer: str) -> u64 fails { Error 
     score(prefs, offer)?.quality
 }
 
+/// Whether the field was absent, as distinct from a present empty list.
+pub fn Preferences.is_missing(prefs: Preferences) -> bool { prefs.missing }
+
+/// Count nonempty ranges across all lines, including repeated ranges.
+pub fn Preferences.range_count(prefs: Preferences) -> u64 { prefs.rules.len() }
+
+/// The request field to include in Vary when the resource uses these preferences.
+pub fn Preferences.vary_field(prefs: Preferences) -> str {
+    match prefs.kind {
+        .Encoding => "Accept-Encoding",
+        .Language => "Accept-Language",
+        .Media => "Accept",
+    }
+}
+
+priv fn assessment(s: Score) -> Assessment {
+    Assessment { quality: s.quality, basis: s.basis }
+}
+
+/// Distinguish an explicit veto from an unmatched offer or implicit fallback.
+pub fn Preferences.explain(prefs: Preferences, offer: str) -> Assessment fails { Error } {
+    assessment(score(prefs, offer)?)
+}
+
+priv fn check_offers(offers: [str]) fails { Error } {
+    if offers.len() > MAX_OFFERS { fail .TooManyOffers }
+    let remaining = MAX_BYTES
+    for offer in offers {
+        if offer.len() > remaining { fail .TooLong }
+        remaining -= offer.len()
+    }
+}
+
+/// Explain a whole list in server order, including rejected offers.
+pub fn Preferences.evaluate(prefs: Preferences, offers: [str]) -> Vec<Assessment> fails { Error } {
+    check_offers(offers)?
+    let results: Vec<Assessment> = []
+    for value in offers { results.push(assessment(score(prefs, value)?)) }
+    results
+}
+
+priv fn better(a: Score, b: Score) -> bool {
+    a.quality > b.quality || (a.quality == b.quality && a.specificity > b.specificity)
+}
+
 /// Validate every offer. Choose highest quality, then highest specificity,
 /// then earliest server position. None means no acceptable representation.
 pub fn Preferences.choose(prefs: Preferences, offers: [str]) -> Option<Choice> fails { Error } {
-    if offers.len() > MAX_OFFERS { fail .TooManyOffers }
-    let remaining = MAX_BYTES
+    check_offers(offers)?
     let best = Score {}
     let index = 0u64
     for i in 0..offers.len() {
-        if offers[i].len() > remaining { fail .TooLong }
-        remaining -= offers[i].len()
         let candidate = score(prefs, offers[i])?
-        if candidate.quality == 0 { continue }
-        if candidate.quality > best.quality ||
-            (candidate.quality == best.quality && candidate.specificity > best.specificity) {
+        if candidate.quality > 0 && better(candidate, best) {
             best = candidate
             index = i
         }
     }
     if best.quality == 0 { return .None }
     .Some(Choice { value: offers[index].clone(), index, quality: best.quality })
+}
+
+/// Rank acceptable alternatives without reparsing offers or losing duplicate positions.
+pub fn Preferences.ranked(prefs: Preferences, offers: [str]) -> Vec<Choice> fails { Error } {
+    check_offers(offers)?
+    let scores: Vec<Score> = []
+    let order: Vec<u64> = []
+    for i in 0u64..offers.len() {
+        let candidate = score(prefs, offers[i])?
+        scores.push(candidate)
+        if candidate.quality == 0 { continue }
+        // Stable insertion of indices only, bounded by MAX_OFFERS.
+        let at = order.len()
+        order.push(i)
+        while at > 0 && better(candidate, scores[order[at - 1]]) {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = i
+    }
+    let results: Vec<Choice> = []
+    for i in order {
+        results.push(Choice { value: offers[i].clone(), index: i, quality: scores[i].quality })
+    }
+    results
 }
 
 /// Select one concrete media type from the server's offers using Accept.

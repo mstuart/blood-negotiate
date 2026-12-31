@@ -16,6 +16,54 @@ Pass one concrete candidate per offer. Omit weights, wildcards, surrounding whit
 
 ## Functions and methods
 
+### Preferences.evaluate
+
+Validate a batch and return one assessment per offer in original order, including rejected offers. The same count and byte budgets apply as for choose.
+
+```text
+pub fn Preferences.evaluate(prefs: Preferences, offers: [str]) -> Vec<Assessment> fails { Error }
+```
+
+### Preferences.explain
+
+Return the quality and governing rule for a single concrete offer. Range indices start at zero and ignore empty members.
+
+```text
+pub fn Preferences.explain(prefs: Preferences, offer: str) -> Assessment fails { Error }
+```
+
+### Preferences.is_missing
+
+Distinguish absent input from a present field containing no ranges.
+
+```text
+pub fn Preferences.is_missing(prefs: Preferences) -> bool
+```
+
+### Preferences.range_count
+
+Count parsed nonempty ranges across all lines, including duplicates and zero weights.
+
+```text
+pub fn Preferences.range_count(prefs: Preferences) -> u64
+```
+
+### Preferences.ranked
+
+Return all acceptable choices in descending quality and specificity order. Ties preserve server order and duplicate positions. Rejected offers are omitted.
+
+```text
+pub fn Preferences.ranked(prefs: Preferences, offers: [str]) -> Vec<Choice> fails { Error }
+```
+
+### Preferences.vary_field
+
+Get the canonical request field name to append to Vary when this dimension affects the response, even when the request omitted that field.
+
+```text
+pub fn Preferences.vary_field(prefs: Preferences) -> str
+```
+
 ### Preferences.choose
 
 Validate every offer. Choose highest quality, then highest specificity, then earliest server position. `.None` means no acceptable representation, including when the offer list is empty.
@@ -81,6 +129,18 @@ pub fn media(values: [str], offers: [str]) -> Option<Choice> fails { Error }
 ```
 
 ## Types and errors
+
+### Assessment and Basis
+
+```text
+pub struct Assessment {
+    pub quality: u64
+    pub basis: Basis
+}
+pub enum Basis { Missing, Unmatched, ImplicitIdentity, Range(u64) }
+```
+
+`.Missing` means an absent field accepts the offer. `.Unmatched` means no rule applies. `.ImplicitIdentity` marks the unencoded fallback. `.Range(i)` identifies the governing rule, even for a veto. Equally specific rules with the same weight keep the first matching index.
 
 ### Choice
 

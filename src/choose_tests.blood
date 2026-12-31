@@ -144,3 +144,58 @@ test "content coding aliases compare case insensitively and preserve server spel
         value: "X-Compress", index: 1, quality: 1000,
     })
 }
+
+test "explanations separate absence, no match, explicit exclusion and fallback" {
+    let missing = accept_encoding([])?
+    assert missing.is_missing() && missing.range_count() == 0
+    assert missing.vary_field() == "Accept-Encoding"
+    assert missing.explain("gzip")?.basis == .Missing
+    let empty = accept_encoding([" , "])?
+    assert !empty.is_missing() && empty.range_count() == 0
+    assert empty.explain("br")?.basis == .Unmatched
+    assert empty.explain("identity")?.basis == .ImplicitIdentity
+    let prefs = accept_encoding([",gzip;q=0.5,,", "x-gzip;q=0.9,gzip;q=0.9, *;q=0"])?
+    assert prefs.range_count() == 4
+    let all = prefs.evaluate(["identity", "gzip", "br"])?
+    assert all[0] == Assessment { quality: 0, basis: .Range(3) }
+    assert all[1] == Assessment { quality: 900, basis: .Range(1) }
+    assert all[2] == all[0]
+}
+
+test "rank preserves server spelling, stable ties, duplicates and parameter specificity" {
+    let prefs = accept(["text/*, text/html;v=1, text/html;q=0, */*;q=0.5"])?
+    let offers = ["image/png", "text/plain", "text/html", "TEXT/HTML;v=1", "text/plain"]
+    assert prefs.vary_field() == "Accept"
+    assert prefs.explain("text/html")?.basis == .Range(2)
+    let ranked = prefs.ranked(offers)?
+    assert ranked.len() == 4
+    assert prefs.choose(offers)? == .Some(ranked[0].clone())
+    assert ranked[0].value == "TEXT/HTML;v=1" && ranked[0].index == 3
+    assert ranked[1].index == 1 && ranked[2].index == 4 && ranked[3].index == 0
+    assert prefs.ranked(["text/html"])?.is_empty()
+}
+
+test "ranked language choices agree with repeated single selection" {
+    let prefs = accept_language(["en, en-US, fr;q=0.1"])?
+    assert prefs.vary_field() == "Accept-Language"
+    let choices = prefs.ranked(["fr", "en", "en-US", "de"])?
+    assert choices.len() == 3 && choices[0].index == 2
+    assert choices[1].index == 1 && choices[2].index == 0
+    let codes = accept_encoding(["*;q=0.001"])?
+    assert codes.ranked(["identity", "br"])?[0].value == "br"
+}
+
+test "all batch operations enforce aggregate limits and validate later offers" {
+    let prefs = accept_encoding([])?
+    let too_big = ["ok", std.text.repeat("x", MAX_BYTES)]
+    assert (try prefs.ranked(too_big)) is .Err(.TooLong)
+    assert (try prefs.evaluate(too_big)) is .Err(.TooLong)
+    assert (try prefs.ranked(["gzip", "*"])) is .Err(.InvalidOffer)
+    assert (try prefs.evaluate(["gzip", "*"])) is .Err(.InvalidOffer)
+    let many: Vec<str> = []
+    for _ in 0..MAX_OFFERS { many.push("gzip") }
+    assert prefs.ranked(many)?.len() == MAX_OFFERS
+    many.push("br")
+    assert (try prefs.ranked(many)) is .Err(.TooManyOffers)
+    assert (try prefs.evaluate(many)) is .Err(.TooManyOffers)
+}
