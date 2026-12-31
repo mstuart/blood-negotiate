@@ -104,3 +104,9 @@ test "reuse preferences across media offers" {
 ```
 
 See the [API reference](api.md) for the complete list of declarations.
+
+## Explain a fallback
+
+With `Accept-Encoding: gzip;q=0, br`, evaluating `["gzip", "zstd", "identity", "br"]` yields four different decisions. The first range rejects gzip. No range matches zstd. Identity remains available as an implicit fallback, and the second range selects br. Use `evaluate` to see each decision, or `ranked` to get just br and identity in preference order if the first encoder might be unavailable.
+
+Use the original offer indices to find the corresponding encoders. Append `vary_field()` to the response’s existing Vary fields when the selection affects a cacheable response. Keep other negotiation dimensions intact.
